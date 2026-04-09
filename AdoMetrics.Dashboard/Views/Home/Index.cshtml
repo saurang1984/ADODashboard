@@ -1,0 +1,211 @@
+﻿@using System.Text.Json
+@model AdoMetrics.Dashboard.Models.DashboardIndexViewModel
+
+@{
+    ViewData["Title"] = "Leadership Dashboard";
+}
+
+<h2 class="mb-3">DOIT Leadership Dashboard</h2>
+
+<form method="get" class="card card-body mb-4">
+    <div class="row g-2">
+        <div class="col-md-2">
+            <label class="form-label">Organization</label>
+            <select name="Organization" class="form-select">
+                <option value="">All</option>
+                @foreach (var item in Model.Filters.Organizations)
+                {
+                    if (string.Equals(Model.Filter.Organization, item.Value, StringComparison.Ordinal))
+                    {
+                        <option value="@item.Value" selected>@item.Label</option>
+                    }
+                    else
+                    {
+                        <option value="@item.Value">@item.Label</option>
+                    }
+                }
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label class="form-label">Project</label>
+            <select name="ProjectId" class="form-select">
+                <option value="">All</option>
+                @foreach (var item in Model.Filters.Projects)
+                {
+                    if (string.Equals(Model.Filter.ProjectId, item.Value, StringComparison.Ordinal))
+                    {
+                        <option value="@item.Value" selected>@item.Label</option>
+                    }
+                    else
+                    {
+                        <option value="@item.Value">@item.Label</option>
+                    }
+                }
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label class="form-label">Team</label>
+            <select name="TeamId" class="form-select">
+                <option value="">All</option>
+                @foreach (var item in Model.Filters.Teams)
+                {
+                    if (string.Equals(Model.Filter.TeamId, item.Value, StringComparison.Ordinal))
+                    {
+                        <option value="@item.Value" selected>@item.Label</option>
+                    }
+                    else
+                    {
+                        <option value="@item.Value">@item.Label</option>
+                    }
+                }
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label class="form-label">Sprint</label>
+            <select name="IterationId" class="form-select">
+                <option value="">All</option>
+                @foreach (var item in Model.Filters.Iterations)
+                {
+                    if (string.Equals(Model.Filter.IterationId, item.Value, StringComparison.Ordinal))
+                    {
+                        <option value="@item.Value" selected>@item.Label</option>
+                    }
+                    else
+                    {
+                        <option value="@item.Value">@item.Label</option>
+                    }
+                }
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label class="form-label">From</label>
+            <input type="date" name="FromDate" value="@Model.Filter.FromDate?.ToString("yyyy-MM-dd")" class="form-control" />
+        </div>
+        <div class="col-md-2">
+            <label class="form-label">To</label>
+            <input type="date" name="ToDate" value="@Model.Filter.ToDate?.ToString("yyyy-MM-dd")" class="form-control" />
+        </div>
+    </div>
+    <div class="mt-3">
+        <button class="btn btn-primary" type="submit">Apply Filters</button>
+        <a class="btn btn-outline-secondary" href="/">Reset</a>
+    </div>
+</form>
+
+<div class="row row-cols-1 row-cols-md-3 g-3 mb-4">
+    <div class="col"><div class="card card-body"><h6>Total Organizations</h6><h3>@Model.Executive.TotalOrganizations</h3></div></div>
+    <div class="col"><div class="card card-body"><h6>Total Projects</h6><h3>@Model.Executive.TotalProjects</h3></div></div>
+    <div class="col"><div class="card card-body"><h6>Total Teams</h6><h3>@Model.Executive.TotalTeams</h3></div></div>
+    <div class="col"><div class="card card-body"><h6>Active Sprints</h6><h3>@Model.Executive.ActiveSprints</h3></div></div>
+    <div class="col"><div class="card card-body"><h6>Current Sprint Work Items</h6><h3>@Model.Executive.TotalWorkItemsCurrentSprint</h3></div></div>
+    <div class="col"><div class="card card-body"><h6>Completed vs Remaining</h6><h3>@Model.Executive.CompletedWorkItemsCurrentSprint / @Model.Executive.RemainingWorkItemsCurrentSprint</h3></div></div>
+    <div class="col"><div class="card card-body"><h6>Average Velocity</h6><h3>@Model.Executive.AverageVelocity.ToString("N1")</h3></div></div>
+    <div class="col"><div class="card card-body"><h6>Capacity vs Velocity</h6><h3>@Model.Executive.CapacityVsVelocityPercent.ToString("N1")%</h3></div></div>
+</div>
+
+<div class="alert alert-info">@Model.ExecutiveSummary</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-6"><div class="card card-body"><h6>Velocity Trend by Sprint</h6><canvas id="velocityChart"></canvas></div></div>
+    <div class="col-lg-6"><div class="card card-body"><h6>Build Success vs Failures</h6><canvas id="buildChart"></canvas></div></div>
+    <div class="col-lg-6"><div class="card card-body"><h6>Work Item State Distribution</h6><canvas id="stateChart"></canvas></div></div>
+    <div class="col-lg-6"><div class="card card-body"><h6>Work Item Type Distribution</h6><canvas id="typeChart"></canvas></div></div>
+    <div class="col-lg-6"><div class="card card-body"><h6>Top Teams by Velocity</h6><canvas id="topTeamsChart"></canvas></div></div>
+    <div class="col-lg-6"><div class="card card-body"><h6>Teams with Most Remaining Work</h6><canvas id="remainingTeamsChart"></canvas></div></div>
+    <div class="col-lg-12"><div class="card card-body"><h6>Capacity vs Completed Work</h6><canvas id="capacityChart"></canvas></div></div>
+</div>
+
+<div class="card card-body">
+    <h5>Organization → Project → Team Drilldown</h5>
+    <div class="table-responsive">
+        <table class="table table-striped table-sm">
+            <thead>
+                <tr>
+                    <th>Organization</th>
+                    <th>Project</th>
+                    <th>Team</th>
+                    <th>Sprint</th>
+                    <th>Velocity</th>
+                    <th>Remaining Work Items</th>
+                    <th>Build Failures</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var row in Model.Drilldown)
+                {
+                    <tr>
+                        <td>@row.Organization</td>
+                        <td>@row.Project</td>
+                        <td>@row.Team</td>
+                        <td>@row.Iteration</td>
+                        <td>@row.Velocity.ToString("N1")</td>
+                        <td>@row.RemainingWorkItems</td>
+                        <td>@row.BuildFailures</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+</div>
+
+@section Scripts {
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script>
+        const velocity = @Html.Raw(JsonSerializer.Serialize(Model.VelocityTrend));
+        const stateDist = @Html.Raw(JsonSerializer.Serialize(Model.WorkItemStates));
+        const typeDist = @Html.Raw(JsonSerializer.Serialize(Model.WorkItemTypes));
+        const topTeams = @Html.Raw(JsonSerializer.Serialize(Model.TopTeamsByVelocity));
+        const remainingTeams = @Html.Raw(JsonSerializer.Serialize(Model.TeamsWithRemainingWork));
+        const capacity = @Html.Raw(JsonSerializer.Serialize(Model.CapacityVsCompleted));
+        const builds = @Html.Raw(JsonSerializer.Serialize(Model.BuildTrend));
+
+        new Chart(document.getElementById('velocityChart'), {
+            type: 'line',
+            data: { labels: velocity.map(x => x.SprintLabel), datasets: [{ label: 'Velocity', data: velocity.map(x => x.Velocity), borderColor: '#2563eb', tension: 0.25 }] }
+        });
+
+        new Chart(document.getElementById('buildChart'), {
+            type: 'bar',
+            data: {
+                labels: builds.map(x => x.SprintLabel),
+                datasets: [
+                    { label: 'Success', data: builds.map(x => x.Success), backgroundColor: '#16a34a' },
+                    { label: 'Failed', data: builds.map(x => x.Failed), backgroundColor: '#dc2626' }
+                ]
+            }
+        });
+
+        new Chart(document.getElementById('stateChart'), {
+            type: 'pie',
+            data: { labels: stateDist.map(x => x.Label), datasets: [{ data: stateDist.map(x => x.Value) }] }
+        });
+
+        new Chart(document.getElementById('typeChart'), {
+            type: 'doughnut',
+            data: { labels: typeDist.map(x => x.Label), datasets: [{ data: typeDist.map(x => x.Value) }] }
+        });
+
+        new Chart(document.getElementById('topTeamsChart'), {
+            type: 'bar',
+            data: { labels: topTeams.map(x => x.TeamPath), datasets: [{ label: 'Velocity', data: topTeams.map(x => x.Value), backgroundColor: '#0ea5e9' }] },
+            options: { indexAxis: 'y' }
+        });
+
+        new Chart(document.getElementById('remainingTeamsChart'), {
+            type: 'bar',
+            data: { labels: remainingTeams.map(x => x.TeamPath), datasets: [{ label: 'Remaining Work', data: remainingTeams.map(x => x.Value), backgroundColor: '#f59e0b' }] },
+            options: { indexAxis: 'y' }
+        });
+
+        new Chart(document.getElementById('capacityChart'), {
+            type: 'bar',
+            data: {
+                labels: capacity.map(x => x.TeamPath),
+                datasets: [
+                    { label: 'Capacity', data: capacity.map(x => x.Capacity), backgroundColor: '#22c55e' },
+                    { label: 'Completed', data: capacity.map(x => x.Completed), backgroundColor: '#3b82f6' }
+                ]
+            }
+        });
+    </script>
+}
