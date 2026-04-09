@@ -1,0 +1,2 @@
+# one entry per line: organization|pat
+# example: contoso|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx

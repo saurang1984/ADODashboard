@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="AdoMetrics.Collector/AdoMetrics.Collector.csproj" />
+  <Project Path="AdoMetrics.Dashboard/AdoMetrics.Dashboard.csproj" />
+</Solution>
