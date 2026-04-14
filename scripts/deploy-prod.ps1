@@ -2,6 +2,9 @@ param()
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+    $global:PSNativeCommandUseErrorActionPreference = $false
+}
 
 # ==============================
 # Fill ONLY these 6 variables
@@ -74,10 +77,67 @@ Write-Host "Updated $orgFile" -ForegroundColor Green
 # ==============================
 # Create infrastructure
 # ==============================
-az group create -n $ResourceGroup -l $Location --output none
+# Resource Group
+$rgExists = (az group exists -n $ResourceGroup -o tsv) -eq "true"
+if (-not $rgExists) {
+    Write-Host "Creating resource group '$ResourceGroup'..." -ForegroundColor Cyan
+    az group create -n $ResourceGroup -l $Location --output none
+}
+else {
+    $rgLocation = az group show -n $ResourceGroup --query location -o tsv
+    if ($rgLocation -ne $Location) {
+        Write-Warning "Resource group '$ResourceGroup' already exists in '$rgLocation' (requested '$Location'). Using existing group location."
+    }
+    else {
+        Write-Host "Resource group '$ResourceGroup' exists and location is valid. Skipping create." -ForegroundColor DarkYellow
+    }
+}
 
-az storage account create -n $StorageAccount -g $ResourceGroup -l $Location --sku Standard_LRS --kind StorageV2 --allow-blob-public-access false --output none
-az keyvault create -n $KeyVaultName -g $ResourceGroup -l $Location --enable-rbac-authorization true --output none
+# Storage Account
+$storageExists = $false
+$storageInfo = $null
+try {
+    $storageInfo = az storage account show -g $ResourceGroup -n $StorageAccount -o json | ConvertFrom-Json
+    $storageExists = $true
+} catch {}
+
+if (-not $storageExists) {
+    Write-Host "Creating storage account '$StorageAccount'..." -ForegroundColor Cyan
+    az storage account create -n $StorageAccount -g $ResourceGroup -l $Location --sku Standard_LRS --kind StorageV2 --allow-blob-public-access false --output none
+}
+else {
+    Write-Host "Storage account '$StorageAccount' exists. Validating configuration..." -ForegroundColor DarkYellow
+    if ($storageInfo.kind -ne 'StorageV2' -or $storageInfo.sku.name -ne 'Standard_LRS' -or $storageInfo.allowBlobPublicAccess -ne $false) {
+        az storage account update -g $ResourceGroup -n $StorageAccount --allow-blob-public-access false --output none
+        Write-Host "Storage account updated to required settings." -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "Storage account configuration valid. Skipping update." -ForegroundColor DarkYellow
+    }
+}
+
+# Key Vault
+$kvExists = $false
+$kvInfo = $null
+try {
+    $kvInfo = az keyvault show -n $KeyVaultName -o json | ConvertFrom-Json
+    $kvExists = $true
+} catch {}
+
+if (-not $kvExists) {
+    Write-Host "Creating key vault '$KeyVaultName'..." -ForegroundColor Cyan
+    az keyvault create -n $KeyVaultName -g $ResourceGroup -l $Location --enable-rbac-authorization true --output none
+}
+else {
+    Write-Host "Key vault '$KeyVaultName' exists. Validating configuration..." -ForegroundColor DarkYellow
+    if (-not $kvInfo.properties.enableRbacAuthorization) {
+        az keyvault update -n $KeyVaultName --enable-rbac-authorization true --output none
+        Write-Host "Key vault updated to RBAC authorization mode." -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "Key vault RBAC mode is valid. Skipping update." -ForegroundColor DarkYellow
+    }
+}
 
 $kvId = az keyvault show -n $KeyVaultName --query id -o tsv
 az role assignment create --assignee-object-id $currentUserObjectId --assignee-principal-type User --role "Key Vault Secrets Officer" --scope $kvId --output none 2>$null
@@ -127,7 +187,44 @@ resource allowAzure 'Microsoft.Sql/servers/firewallRules@2023-08-01-preview' = {
 }
 '@ | Set-Content -Path $tmpBicep -Encoding UTF8
 
-az deployment group create -g $ResourceGroup --template-file $tmpBicep --parameters location=$Location sqlServerName=$SqlServerName sqlDbName=$SqlDatabaseName aadAdminObjectId=$currentUserObjectId aadAdminLogin=$currentUserUpn tenantId=$tenantId --output none
+# SQL Server / DB
+$sqlServerExists = $false
+try {
+    az sql server show -g $ResourceGroup -n $SqlServerName --output none
+    $sqlServerExists = $true
+} catch {}
+
+if (-not $sqlServerExists) {
+    Write-Host "Creating SQL server/database via Bicep deployment..." -ForegroundColor Cyan
+    az deployment group create -g $ResourceGroup --template-file $tmpBicep --parameters location=$Location sqlServerName=$SqlServerName sqlDbName=$SqlDatabaseName aadAdminObjectId=$currentUserObjectId aadAdminLogin=$currentUserUpn tenantId=$tenantId --output none
+}
+else {
+    Write-Host "SQL server '$SqlServerName' exists. Validating database and policies..." -ForegroundColor DarkYellow
+    # Ensure AAD-only auth is enabled
+    try { az sql server ad-only-auth enable -g $ResourceGroup -s $SqlServerName --output none } catch {}
+
+    # Ensure database exists and tier is S3
+    $dbExists = $false
+    try {
+        az sql db show -g $ResourceGroup -s $SqlServerName -n $SqlDatabaseName --output none
+        $dbExists = $true
+    } catch {}
+
+    if (-not $dbExists) {
+        az sql db create -g $ResourceGroup -s $SqlServerName -n $SqlDatabaseName --service-objective S3 --output none
+        Write-Host "Created SQL database '$SqlDatabaseName' (S3)." -ForegroundColor Yellow
+    }
+    else {
+        $currentSku = az sql db show -g $ResourceGroup -s $SqlServerName -n $SqlDatabaseName --query sku.name -o tsv
+        if ($currentSku -ne 'S3') {
+            az sql db update -g $ResourceGroup -s $SqlServerName -n $SqlDatabaseName --service-objective S3 --output none
+            Write-Host "Updated SQL database tier to S3." -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "SQL database tier already S3. Skipping update." -ForegroundColor DarkYellow
+        }
+    }
+}
 
 try {
     $publicIp = (Invoke-RestMethod -Uri "https://ifconfig.me/ip" -Method Get).Trim()
@@ -138,9 +235,55 @@ try {
     Write-Warning "Could not auto-add client firewall rule. Add manually if sqlcmd fails."
 }
 
-az appservice plan create -g $ResourceGroup -n $PlanName --is-linux --sku P1v3 --number-of-workers 2 --output none
-az webapp create -g $ResourceGroup -p $PlanName -n $WebAppName --runtime "DOTNETCORE:8.0" --output none
-az functionapp create -g $ResourceGroup -n $FuncAppName --plan $PlanName --storage-account $StorageAccount --runtime dotnet-isolated --runtime-version 8 --functions-version 4 --output none
+# App Service Plan
+$planExists = $false
+try {
+    az appservice plan show -g $ResourceGroup -n $PlanName --output none
+    $planExists = $true
+} catch {}
+
+if (-not $planExists) {
+    Write-Host "Creating app service plan '$PlanName'..." -ForegroundColor Cyan
+    az appservice plan create -g $ResourceGroup -n $PlanName --is-linux --sku P1v3 --number-of-workers 2 --output none
+}
+else {
+    Write-Host "App service plan '$PlanName' exists. Validating SKU/instance count..." -ForegroundColor DarkYellow
+    az appservice plan update -g $ResourceGroup -n $PlanName --sku P1v3 --number-of-workers 2 --output none
+}
+
+# Web App
+$webExists = $false
+try {
+    az webapp show -g $ResourceGroup -n $WebAppName --output none
+    $webExists = $true
+} catch {}
+
+if (-not $webExists) {
+    Write-Host "Creating web app '$WebAppName'..." -ForegroundColor Cyan
+    az webapp create -g $ResourceGroup -p $PlanName -n $WebAppName --runtime "DOTNETCORE:8.0" --output none
+}
+else {
+    Write-Host "Web app '$WebAppName' exists. Validating app service plan assignment..." -ForegroundColor DarkYellow
+    az webapp update -g $ResourceGroup -n $WebAppName --plan $PlanName --output none
+}
+
+# Function App
+$funcExists = $false
+try {
+    az functionapp show -g $ResourceGroup -n $FuncAppName --output none
+    $funcExists = $true
+} catch {}
+
+if (-not $funcExists) {
+    Write-Host "Creating function app '$FuncAppName'..." -ForegroundColor Cyan
+    az functionapp create -g $ResourceGroup -n $FuncAppName --plan $PlanName --storage-account $StorageAccount --runtime dotnet-isolated --runtime-version 8 --functions-version 4 --output none
+}
+else {
+    Write-Host "Function app '$FuncAppName' exists. Validating plan/runtime..." -ForegroundColor DarkYellow
+    az functionapp update -g $ResourceGroup -n $FuncAppName --plan $PlanName --output none
+    $funcConfigId = az functionapp show -g $ResourceGroup -n $FuncAppName --query "id" -o tsv
+    az resource update --ids "$funcConfigId/config/web" --set properties.linuxFxVersion='DOTNET-ISOLATED|8.0' --output none
+}
 
 # ==============================
 # Identity + RBAC
@@ -177,26 +320,47 @@ ALTER ROLE db_datareader ADD MEMBER [$FuncAppName];
 ALTER ROLE db_datawriter ADD MEMBER [$FuncAppName];
 ALTER ROLE db_ddladmin   ADD MEMBER [$FuncAppName];
 "@
-sqlcmd -S "tcp:$sqlFqdn" -d $SqlDatabaseName -G -U $currentUserUpn -Q $sql
 
-# ==============================
-# Set PAT secrets in Key Vault
-# ==============================
-Write-Host "Enter PAT values for each mapped secret (input hidden)." -ForegroundColor Yellow
-$uniqueSecretNames = $OrgSecretMappings | ForEach-Object { ($_ -split '\|')[1].Trim() } | Sort-Object -Unique
-foreach ($secretName in $uniqueSecretNames) {
-    $secure = Read-Host "PAT for secret '$secretName'" -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+$sqlConfigured = $false
+for ($attempt = 1; $attempt -le 5; $attempt++) {
     try {
-        $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        sqlcmd -S "tcp:$sqlFqdn" -d $SqlDatabaseName -G -U $currentUserUpn -Q $sql
+        $exitCode = $LASTEXITCODE
+        $ErrorActionPreference = $prev
+
+        if ($exitCode -eq 0) {
+            $sqlConfigured = $true
+            break
+        }
     }
-    finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    catch {
+        $ErrorActionPreference = $prev
     }
 
-    if ([string]::IsNullOrWhiteSpace($plain)) { throw "PAT for secret '$secretName' cannot be empty." }
-    az keyvault secret set --vault-name $KeyVaultName -n $secretName --value $plain --output none
+    Write-Warning "sqlcmd attempt $attempt failed. Retrying in 15 seconds..."
+    Start-Sleep -Seconds 15
 }
+
+if (-not $sqlConfigured) {
+    Write-Warning "SQL principal/role setup did not complete in script. Run this manually after deployment if needed."
+    Write-Host "sqlcmd -S tcp:$sqlFqdn -d $SqlDatabaseName -G -U $currentUserUpn -Q <sql-role-script>" -ForegroundColor Yellow
+}
+
+# ==============================
+# PAT secrets in Key Vault
+# ==============================
+# NOTE:
+# This section is intentionally non-interactive. Populate secrets manually before running collector.
+# Required secret names are derived from $OrgSecretMappings.
+# Example:
+#   az keyvault secret set --vault-name <kv-name> -n ado-pat-sp-poc --value <PAT>
+#   az keyvault secret set --vault-name <kv-name> -n ado-pat-saurangpatel --value <PAT>
+
+$uniqueSecretNames = $OrgSecretMappings | ForEach-Object { ($_ -split '\|')[1].Trim() } | Sort-Object -Unique
+Write-Host "Skipping PAT prompt. Ensure the following Key Vault secrets already exist in '$KeyVaultName':" -ForegroundColor Yellow
+$uniqueSecretNames | ForEach-Object { Write-Host "  - $_" }
 
 # ==============================
 # App settings
@@ -207,7 +371,8 @@ az webapp config appsettings set -g $ResourceGroup -n $WebAppName --settings "AD
 
 az functionapp config appsettings set -g $ResourceGroup -n $FuncAppName --settings "FUNCTIONS_WORKER_RUNTIME=dotnet-isolated" "FUNCTIONS_EXTENSION_VERSION=~4" "COLLECTOR_SCHEDULE=$CollectorSchedule" "ADO_METRICS_SQL_CONNECTION_STRING=$miConn" "ADO_METRICS_KEYVAULT_URL=https://$KeyVaultName.vault.azure.net/" "AzureWebJobsStorage__accountName=$StorageAccount" "AzureWebJobsStorage__blobServiceUri=https://$StorageAccount.blob.core.windows.net" "AzureWebJobsStorage__queueServiceUri=https://$StorageAccount.queue.core.windows.net" "AzureWebJobsStorage__tableServiceUri=https://$StorageAccount.table.core.windows.net" "AzureWebJobsStorage__credential=managedidentity" --output none
 
-az functionapp config appsettings delete -g $ResourceGroup -n $FuncAppName --setting-names AzureWebJobsStorage --output none 2>$null
+# Use cmd wrapper to avoid Windows PowerShell NativeCommandError on benign stderr warnings.
+cmd /c "az functionapp config appsettings delete -g $ResourceGroup -n $FuncAppName --setting-names AzureWebJobsStorage --output none 1>nul 2>nul"
 
 # ==============================
 # Build + deploy apps
